@@ -213,8 +213,141 @@
     });
   }
 
+  /* ---------- Envio direto ao Supabase Storage (protocolo TUS, retomável) ---------- */
+  const TUS_CHUNK = 6 * 1024 * 1024; // tamanho de parte exigido pelo Supabase
+  const VARIANT_WIDTHS = [480, 960, 1600, 2400];
+  const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+  const cancelledErr = () => Object.assign(new Error('Cancelado'), { status: -1 });
+
+  function tusReq(method, url, headers, body, onProgress, ctrl) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      ctrl.xhr = xhr;
+      xhr.open(method, url);
+      Object.keys(headers).forEach((k) => xhr.setRequestHeader(k, headers[k]));
+      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded); };
+      xhr.onload = () => resolve(xhr);
+      xhr.onerror = () => reject(Object.assign(new Error('Conexão interrompida'), { status: 0 }));
+      xhr.onabort = () => reject(cancelledErr());
+      xhr.send(body == null ? null : body);
+    });
+  }
+
+  function tusError(xhr) {
+    let msg = '';
+    try { const d = JSON.parse(xhr.responseText || '{}'); msg = d.message || d.error || ''; } catch (e) { msg = (xhr.responseText || '').slice(0, 160); }
+    if (xhr.status === 413 || /maximum allowed size|too large/i.test(msg)) msg = 'O arquivo é maior que o limite aceito pelo armazenamento (Supabase). Aumente o limite do bucket/plano ou envie uma versão mais leve.';
+    return Object.assign(new Error(msg || ('O armazenamento recusou o envio (' + xhr.status + ').')), { status: xhr.status });
+  }
+
+  const tusOffset = (xhr) => parseInt(xhr.getResponseHeader('Upload-Offset') || '0', 10) || 0;
+
+  async function tusUpload(file, target, onProgress, ctrl) {
+    const S = target.storage;
+    const base = { 'Tus-Resumable': '1.0.0', apikey: S.apikey, 'x-signature': target.token, 'x-upsert': 'true' };
+    const key = 'conecta-tus:' + target.path + ':' + file.size;
+    let url = null;
+    try { url = localStorage.getItem(key); } catch (e) { /* navegação privada */ }
+    let offset = 0;
+    if (url) {
+      try {
+        const h = await tusReq('HEAD', url, base, null, null, ctrl);
+        if (h.status === 200 || h.status === 204) offset = tusOffset(h); else url = null;
+      } catch (e) { if (e.status === -1) throw e; url = null; }
+    }
+    if (!url) {
+      const meta = [
+        'bucketName ' + b64(S.bucket), 'objectName ' + b64(target.path),
+        'contentType ' + b64(target.type || file.type || 'application/octet-stream'), 'cacheControl ' + b64('31536000'),
+      ].join(',');
+      const r = await tusReq('POST', S.endpoint, Object.assign({}, base, { 'Upload-Length': String(file.size), 'Upload-Metadata': meta }), null, null, ctrl);
+      if (r.status !== 201 || !r.getResponseHeader('Location')) throw tusError(r);
+      url = new URL(r.getResponseHeader('Location'), S.endpoint).href;
+      try { localStorage.setItem(key, url); } catch (e) { /* */ }
+      offset = 0;
+    }
+    onProgress(offset);
+    let fails = 0;
+    while (offset < file.size) {
+      if (ctrl.cancelled) throw cancelledErr();
+      const start = offset;
+      const end = Math.min(file.size, start + TUS_CHUNK);
+      try {
+        const r = await tusReq('PATCH', url, Object.assign({}, base, { 'Upload-Offset': String(start), 'Content-Type': 'application/offset+octet-stream' }), file.slice(start, end), (n) => onProgress(start + n), ctrl);
+        if (r.status === 204 || r.status === 200) { offset = r.getResponseHeader('Upload-Offset') ? tusOffset(r) : end; fails = 0; onProgress(offset); continue; }
+        if (r.status === 409) { const h = await tusReq('HEAD', url, base, null, null, ctrl); offset = tusOffset(h); continue; }
+        if ([401, 403, 404, 410].includes(r.status)) {
+          // envio expirado (mais de 24 h) ou autorização vencida: recomeça com um novo token
+          try { localStorage.removeItem(key); } catch (e) { /* */ }
+          throw Object.assign(tusError(r), { restart: true });
+        }
+        if (r.status >= 400 && r.status < 500) throw Object.assign(tusError(r), { fatal: true });
+        throw Object.assign(new Error('Erro ' + r.status), { status: r.status });
+      } catch (err) {
+        if (err.status === -1 || ctrl.cancelled || err.restart || err.fatal) throw err;
+        fails++;
+        if (fails > 7) throw new Error('Não foi possível concluir o envio. Verifique a conexão e selecione o arquivo novamente para continuar de onde parou.');
+        ctrl.onRetry && ctrl.onRetry(fails);
+        await sleep(Math.min(30000, 1000 * Math.pow(2, fails - 1)));
+        try { const h = await tusReq('HEAD', url, base, null, null, ctrl); if (h.status === 200 || h.status === 204) offset = tusOffset(h); } catch (e) { if (e.status === -1) throw e; }
+      }
+    }
+    try { localStorage.removeItem(key); } catch (e) { /* */ }
+  }
+
+  /** Versões reduzidas da imagem (480 a 2400 px), geradas no navegador. */
+  async function makeVariants(file) {
+    const out = { list: [], width: 0, height: 0 };
+    if (!/^image\/(jpeg|png|webp)$/.test(file.type)) return out;
+    try {
+      const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      out.width = bmp.width; out.height = bmp.height;
+      for (const w of VARIANT_WIDTHS) {
+        if (w >= bmp.width) break;
+        const c = document.createElement('canvas');
+        c.width = w; c.height = Math.max(1, Math.round(bmp.height * w / bmp.width));
+        c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+        let blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.8));
+        let ext = 'webp';
+        if (!blob || blob.type !== 'image/webp') {
+          const t = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+          blob = await new Promise((r) => c.toBlob(r, t, 0.84));
+          ext = t === 'image/jpeg' ? 'jpg' : 'png';
+        }
+        if (blob) out.list.push({ w, ext, blob });
+      }
+      bmp.close && bmp.close();
+    } catch (e) { /* sem versões: a imagem original é usada */ }
+    return out;
+  }
+
+  async function uploadDirect(file, role, extra, onProgress, ctrl) {
+    const vars = await makeVariants(file);
+    const req = () => api('upload/init', { json: { name: file.name, size: file.size, type: file.type, lastModified: file.lastModified, role, variants: vars.list.map((v) => ({ w: v.w, ext: v.ext })) } });
+    let init = await req();
+    const target = (t) => ({ path: t.path, token: t.token, type: t.type, storage: init.storage });
+    try {
+      await tusUpload(file, target(init), onProgress, ctrl);
+    } catch (err) {
+      if (!err.restart) throw err;
+      init = await req();
+      await tusUpload(file, target(init), onProgress, ctrl);
+    }
+    const sent = [];
+    for (const v of init.variants || []) {
+      const b = vars.list.find((x) => x.w === v.w);
+      if (!b) continue;
+      try { await tusUpload(b.blob, target(v), () => {}, ctrl); sent.push({ w: b.w, ext: b.ext }); }
+      catch (e) { if (e.status === -1) throw e; /* versão opcional */ }
+    }
+    const dims = vars.width ? { width: vars.width, height: vars.height } : {};
+    const done = await api('upload/complete', { json: Object.assign({ uploadId: init.uploadId, variants: sent }, dims, extra || {}) });
+    return done.media;
+  }
+
   async function uploadRaw(file, role, extra, onProgress, ctrl) {
-    let init = await api('upload/init', { json: { name: file.name, size: file.size, type: file.type, lastModified: file.lastModified, role } });
+    if (C.storage === 'supabase') return uploadDirect(file, role, extra, onProgress, ctrl);
+    let init = await api('upload/init',{ json: { name: file.name, size: file.size, type: file.type, lastModified: file.lastModified, role } });
     let offset = init.offset;
     let chunk = Math.min(init.chunk || C.chunk, 8 * 1024 * 1024);
     let fails = 0;

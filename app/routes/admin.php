@@ -121,7 +121,7 @@ function admin_projects(): void
     if ($f['status'] === 'rascunho') $where[] = "p.status <> 'published'";
     if ($f['categoria']) { $where[] = 'p.category_id = ?'; $params[] = $f['categoria']; }
     if ($f['formato'] && isset(project_formats()[$f['formato']])) { $where[] = 'p.format = ?'; $params[] = $f['formato']; }
-    if ($f['q'] !== '') { $where[] = '(p.title LIKE ? OR p.client_name LIKE ? OR cl.name LIKE ?)'; array_push($params, "%{$f['q']}%", "%{$f['q']}%", "%{$f['q']}%"); }
+    if ($f['q'] !== '') { $where[] = '(p.title ' . like_op() . ' ? OR p.client_name ' . like_op() . ' ? OR cl.name ' . like_op() . ' ?)'; array_push($params, "%{$f['q']}%", "%{$f['q']}%", "%{$f['q']}%"); }
     $projects = all('SELECT p.*, c.name AS category_name, cl.name AS client_ref,
                        (SELECT COUNT(*) FROM project_media pm WHERE pm.project_id = p.id) AS media_count
                      FROM projects p LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN clients cl ON cl.id = p.client_id
@@ -287,7 +287,7 @@ function admin_audiovisual(): void
 function admin_media(): void
 {
     $actions = '<button class="btn btn--sm" type="button" data-upload-trigger>' . icon('upload', 16) . '<span>Enviar arquivos</span></button>';
-    admin_render('media', ['used' => storage_used(), 'free' => @disk_free_space(UPLOADS_DIR)], 'Biblioteca de mídias', 'midias', $actions);
+    admin_render('media', ['used' => storage_used(), 'free' => storage_remote() ? false : @disk_free_space(UPLOADS_DIR)], 'Biblioteca de mídias', 'midias', $actions);
 }
 
 /* ---------- Cadastros simples (clientes, categorias, serviços) ---------- */
@@ -495,7 +495,7 @@ function admin_requests(): void
     $params = [];
     if ($status && isset(request_statuses()[$status])) { $where[] = 'status = ?'; $params[] = $status; }
     elseif (!$status) { $where[] = "status <> 'arquivada'"; }
-    if ($q !== '') { $where[] = '(name LIKE ? OR company LIKE ? OR email LIKE ? OR message LIKE ?)'; array_push($params, "%$q%", "%$q%", "%$q%", "%$q%"); }
+    if ($q !== '') { $where[] = '(name ' . like_op() . ' ? OR company ' . like_op() . ' ? OR email ' . like_op() . ' ? OR message ' . like_op() . ' ?)'; array_push($params, "%$q%", "%$q%", "%$q%", "%$q%"); }
     $rows = all('SELECT * FROM requests WHERE ' . implode(' AND ', $where) . ' ORDER BY created_at DESC LIMIT 500', $params);
     $counts = [];
     foreach (all('SELECT status, COUNT(*) n FROM requests GROUP BY status') as $r) $counts[$r['status']] = (int)$r['n'];
@@ -682,19 +682,40 @@ function admin_settings(): void
     $sys = [
         'Versão da plataforma' => APP_VERSION,
         'PHP' => PHP_VERSION,
-        'Tamanho de cada parte do envio' => fmt_bytes(upload_max_chunk()),
-        'Limite de envio do PHP (post_max_size)' => (string)ini_get('post_max_size'),
-        'Processamento de imagens (GD)' => extension_loaded('gd') ? (function_exists('imagewebp') ? 'Ativo, com WebP' : 'Ativo') : 'Indisponível — imagens serão usadas no tamanho original',
         'Arquivos de mídia' => fmt_bytes(storage_used()),
-        'Banco de dados' => is_file(DB_FILE) ? fmt_bytes((int)filesize(DB_FILE)) : '—',
-        'Espaço livre no servidor' => ($f = @disk_free_space(UPLOADS_DIR)) ? fmt_bytes($f) : 'Não informado',
     ];
+    if (storage_remote()) {
+        $sys += [
+            'Armazenamento' => 'Supabase Storage (bucket "' . SUPABASE_BUCKET . '"), envio direto e retomável',
+            'Versões reduzidas das imagens' => 'Geradas no navegador durante o envio',
+            'Banco de dados' => db_is_pg() ? 'Postgres (Supabase)' : (is_file(DB_FILE) ? fmt_bytes((int)filesize(DB_FILE)) : '—'),
+        ];
+    } else {
+        $sys += [
+            'Tamanho de cada parte do envio' => fmt_bytes(upload_max_chunk()),
+            'Limite de envio do PHP (post_max_size)' => (string)ini_get('post_max_size'),
+            'Processamento de imagens (GD)' => extension_loaded('gd') ? (function_exists('imagewebp') ? 'Ativo, com WebP' : 'Ativo') : 'Indisponível — imagens serão usadas no tamanho original',
+            'Banco de dados' => db_is_pg() ? 'Postgres' : (is_file(DB_FILE) ? fmt_bytes((int)filesize(DB_FILE)) : '—'),
+            'Espaço livre no servidor' => ($f = @disk_free_space(UPLOADS_DIR)) ? fmt_bytes($f) : 'Não informado',
+        ];
+    }
     admin_render('settings', ['me' => $me, 'users' => $users, 'sys' => $sys, 's' => settings_all()], 'Configurações', 'configuracoes');
 }
 
 function admin_backup(): void
 {
     if (!is_post()) redirect('/admin/configuracoes');
+    if (db_is_pg()) {
+        // Cópia completa em JSON (no Postgres não existe um arquivo único de banco)
+        $tables = ['settings', 'users', 'categories', 'clients', 'services', 'media', 'projects', 'project_media', 'portfolios', 'portfolio_projects', 'requests'];
+        $dump = ['app' => 'conecta', 'version' => APP_VERSION, 'exported_at' => now(), 'tables' => []];
+        foreach ($tables as $t) $dump['tables'][$t] = all('SELECT * FROM ' . $t . ($t === 'settings' ? ' ORDER BY k' : ($t === 'portfolio_projects' ? ' ORDER BY portfolio_id, project_id' : ' ORDER BY id')));
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="conecta-banco-' . date('Y-m-d-His') . '.json"');
+        header('Cache-Control: no-store');
+        echo json_encode($dump, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+        exit;
+    }
     $tmp = STORAGE_DIR . '/backup-' . bin2hex(random_bytes(4)) . '.sqlite';
     try {
         db()->exec('VACUUM INTO ' . db()->quote($tmp));

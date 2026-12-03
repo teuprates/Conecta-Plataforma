@@ -3,6 +3,18 @@ declare(strict_types=1);
 
 function install_checks(): array
 {
+    if (db_is_pg() || storage_remote()) {
+        $dbOk = false;
+        try { db(); $dbOk = true; } catch (Throwable $e) { error_log('[conecta] banco: ' . $e->getMessage()); }
+        return [
+            ['PHP 8.0 ou superior', version_compare(PHP_VERSION, '8.0.0', '>='), 'Versão atual: ' . PHP_VERSION, true],
+            ['Banco de dados Postgres (DATABASE_URL)', db_is_pg() && $dbOk, 'Banco de dados da plataforma no Supabase', true],
+            ['Extensão Fileinfo', extension_loaded('fileinfo'), 'Validação dos arquivos enviados', true],
+            ['Extensão cURL', extension_loaded('curl'), 'Comunicação com o Supabase Storage', true],
+            ['Supabase Storage (SUPABASE_URL e chave de serviço)', storage_bucket_ok(), 'Bucket "' . SUPABASE_BUCKET . '" para vídeos e imagens', true],
+            ['Chave pública do Supabase (SUPABASE_ANON_KEY)', storage_public_key() !== '', 'Envio direto dos arquivos pelo navegador', true],
+        ];
+    }
     return [
         ['PHP 8.0 ou superior', version_compare(PHP_VERSION, '8.0.0', '>='), 'Versão atual: ' . PHP_VERSION, true],
         ['Extensão PDO SQLite', extension_loaded('pdo_sqlite'), 'Banco de dados da plataforma', true],

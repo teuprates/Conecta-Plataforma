@@ -1,0 +1,12 @@
+# Usados só em hospedagem PHP tradicional (Apache/Nginx com disco próprio)
+.htaccess
+.user.ini
+nginx.conf.exemplo
+storage/*.sqlite
+storage/*.sqlite-journal
+storage/logs/*.log
+storage/sessions/sess_*
+storage/chunks/*.part
+storage/chunks/*.json
+uploads/*/
+config.php

@@ -105,7 +105,7 @@ function api_media_list(): void
     $where = ["role = 'library'"];
     $params = [];
     if (in_array($kind, ['image', 'video', 'file'], true)) { $where[] = 'kind = ?'; $params[] = $kind; }
-    if ($q !== '') { $where[] = '(original_name LIKE ? OR alt LIKE ?)'; $params[] = "%$q%"; $params[] = "%$q%"; }
+    if ($q !== '') { $where[] = '(original_name ' . like_op() . ' ? OR alt ' . like_op() . ' ?)'; $params[] = "%$q%"; $params[] = "%$q%"; }
     $sqlWhere = implode(' AND ', $where);
     $total = (int)val('SELECT COUNT(*) FROM media WHERE ' . $sqlWhere, $params);
     $rows = all('SELECT * FROM media WHERE ' . $sqlWhere . ' ORDER BY created_at DESC, id DESC LIMIT ' . $per . ' OFFSET ' . (($page - 1) * $per), $params);

@@ -137,7 +137,9 @@ function abs_url(string $p = ''): string
 function asset(string $p): string
 {
     $f = ROOT_DIR . '/assets/' . $p;
-    $v = is_file($f) ? (string)filemtime($f) : APP_VERSION;
+    // Na Vercel a data dos arquivos não muda a cada publicação; o identificador do deploy renova o cache.
+    $deploy = env_value('VERCEL_DEPLOYMENT_ID') ?: env_value('VERCEL_GIT_COMMIT_SHA');
+    $v = $deploy !== '' ? substr($deploy, -12) : (is_file($f) ? (string)filemtime($f) : APP_VERSION);
     return url('assets/' . $p) . '?v=' . $v;
 }
 
@@ -239,11 +241,16 @@ function view(string $name, array $vars = []): string
 function session_boot(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) return;
-    $dir = STORAGE_DIR . '/sessions';
-    if (is_dir($dir) && is_writable($dir)) {
-        session_save_path($dir);
-    }
     $life = 60 * 60 * 24 * 30;
+    if (db_is_pg()) {
+        // Sem disco permanente: sessões gravadas no banco
+        session_set_save_handler(new DbSessionHandler($life), true);
+    } else {
+        $dir = STORAGE_DIR . '/sessions';
+        if (is_dir($dir) && is_writable($dir)) {
+            session_save_path($dir);
+        }
+    }
     ini_set('session.gc_maxlifetime', (string)$life);
     ini_set('session.use_strict_mode', '1');
     session_name('conecta_admin');
@@ -255,6 +262,38 @@ function session_boot(): void
         'samesite' => 'Lax',
     ]);
     session_start();
+}
+
+final class DbSessionHandler implements SessionHandlerInterface
+{
+    public function __construct(private int $life) {}
+
+    public function open(string $path, string $name): bool { return true; }
+
+    public function close(): bool { return true; }
+
+    public function read(string $id): string|false
+    {
+        $r = one('SELECT data FROM sessions WHERE id = ? AND at > ?', [$id, time() - $this->life]);
+        return $r ? (string)$r['data'] : '';
+    }
+
+    public function write(string $id, string $data): bool
+    {
+        q('INSERT INTO sessions (id, data, at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data, at = excluded.at', [$id, $data, time()]);
+        return true;
+    }
+
+    public function destroy(string $id): bool
+    {
+        q('DELETE FROM sessions WHERE id = ?', [$id]);
+        return true;
+    }
+
+    public function gc(int $max_lifetime): int|false
+    {
+        return q('DELETE FROM sessions WHERE at < ?', [time() - max($max_lifetime, $this->life)])->rowCount();
+    }
 }
 
 function flash(string $type, string $msg): void

@@ -14,6 +14,19 @@ if (is_file(ROOT_DIR . '/config.php')) {
 defined('DEBUG') || define('DEBUG', false);
 defined('DB_FILE') || define('DB_FILE', STORAGE_DIR . '/conecta.sqlite');
 
+// Hospedagem sem disco permanente (Vercel): banco Postgres e arquivos no Supabase.
+// Definidos por variáveis de ambiente; sem elas, a plataforma usa SQLite e a pasta uploads.
+function env_value(string $k): string
+{
+    $v = getenv($k);
+    if ($v === false || $v === '') $v = $_ENV[$k] ?? $_SERVER[$k] ?? '';
+    return trim((string)$v);
+}
+defined('DATABASE_URL') || define('DATABASE_URL', env_value('DATABASE_URL'));
+defined('SUPABASE_URL') || define('SUPABASE_URL', rtrim(env_value('SUPABASE_URL'), '/'));
+defined('SUPABASE_SERVICE_KEY') || define('SUPABASE_SERVICE_KEY', env_value('SUPABASE_SERVICE_ROLE_KEY') ?: env_value('SUPABASE_SECRET_KEY'));
+defined('SUPABASE_BUCKET') || define('SUPABASE_BUCKET', env_value('SUPABASE_BUCKET') ?: 'conecta');
+
 error_reporting(E_ALL);
 ini_set('display_errors', DEBUG ? '1' : '0');
 ini_set('log_errors', '1');
@@ -26,6 +39,7 @@ mb_internal_encoding('UTF-8');
 require APP_DIR . '/lib/helpers.php';
 require APP_DIR . '/lib/db.php';
 require APP_DIR . '/lib/auth.php';
+require APP_DIR . '/lib/storage.php';
 require APP_DIR . '/lib/media.php';
 require APP_DIR . '/lib/content.php';
 

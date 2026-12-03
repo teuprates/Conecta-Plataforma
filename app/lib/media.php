@@ -49,7 +49,7 @@ function media_get(?int $id): ?array
 
 function media_url(?array $m): string
 {
-    return $m ? url($m['path']) : '';
+    return $m ? storage_url((string)$m['path']) : '';
 }
 
 function media_variants(array $m): array
@@ -69,7 +69,7 @@ function media_src(?array $m, int $w = 1600): string
     }
     $vars = media_variants($m);
     foreach ($vars as $vw => $p) {
-        if ((int)$vw >= $w) return url($p);
+        if ((int)$vw >= $w) return storage_url((string)$p);
     }
     return media_url($m);
 }
@@ -79,7 +79,7 @@ function media_srcset(?array $m): string
     if (!$m) return '';
     if ($m['kind'] === 'video') return media_srcset(media_get((int)$m['poster_id']));
     $out = [];
-    foreach (media_variants($m) as $vw => $p) $out[] = url($p) . ' ' . (int)$vw . 'w';
+    foreach (media_variants($m) as $vw => $p) $out[] = storage_url((string)$p) . ' ' . (int)$vw . 'w';
     if ($out && $m['width']) $out[] = media_url($m) . ' ' . (int)$m['width'] . 'w';
     return implode(', ', $out);
 }
@@ -193,6 +193,7 @@ function upload_init(array $in, int $userId): array
     $max = max(1, (int)setting('max_upload_mb')) * 1024 * 1024;
     if ($size <= 0) throw new UserError('Arquivo vazio.');
     if ($size > $max) throw new UserError('O arquivo tem ' . fmt_bytes($size) . '. O limite atual é ' . fmt_bytes($max) . ' (ajuste em Configurações).');
+    if (storage_remote()) return upload_init_remote($in, $userId, $name, $size, $ext, $role);
     $free = @disk_free_space(UPLOADS_DIR);
     if ($free !== false && $free < $size * 1.05 + 50 * 1024 * 1024) {
         throw new UserError('Espaço insuficiente no servidor para este arquivo.');
@@ -214,6 +215,7 @@ function upload_init(array $in, int $userId): array
 
 function upload_chunk(string $id, int $offset): array
 {
+    if (storage_remote()) throw new UserError('Recarregue a página para continuar o envio.');
     $meta = upload_meta($id);
     $part = chunks_dir() . '/' . $id . '.part';
     $fh = fopen($part, 'c+b');
@@ -246,6 +248,7 @@ function upload_chunk(string $id, int $offset): array
 
 function upload_complete(string $id, array $in, int $userId): array
 {
+    if (storage_remote()) return upload_complete_remote($id, $in, $userId);
     $meta = upload_meta($id);
     $part = chunks_dir() . '/' . $id . '.part';
     clearstatcache(true, $part);
@@ -325,6 +328,141 @@ function upload_complete(string $id, array $in, int $userId): array
     return media_json($m);
 }
 
+/* ---------- Envio direto ao Supabase Storage (sem passar pelo servidor) ---------- */
+
+const VARIANT_EXTS = ['webp' => 'image/webp', 'jpg' => 'image/jpeg', 'png' => 'image/png'];
+
+function upload_store_ext(string $ext): string
+{
+    return $ext === 'mov' || $ext === 'm4v' ? 'mp4' : ($ext === 'jpeg' ? 'jpg' : $ext);
+}
+
+function upload_mime_for(string $ext): string
+{
+    return [
+        'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp', 'gif' => 'image/gif',
+        'avif' => 'image/avif', 'svg' => 'image/svg+xml', 'mp4' => 'video/mp4', 'm4v' => 'video/mp4', 'mov' => 'video/mp4',
+        'webm' => 'video/webm', 'pdf' => 'application/pdf',
+    ][$ext] ?? 'application/octet-stream';
+}
+
+function pending_upload_get(string $id): ?array
+{
+    if (!preg_match('/^[a-f0-9]{40}$/', $id)) throw new UserError('Envio inválido.');
+    $r = one('SELECT meta FROM pending_uploads WHERE id = ?', [$id]);
+    $m = $r ? json_decode((string)$r['meta'], true) : null;
+    return is_array($m) ? $m : null;
+}
+
+function upload_init_remote(array $in, int $userId, string $name, int $size, string $ext, string $role): array
+{
+    if (mt_rand(1, 20) === 1) q('DELETE FROM pending_uploads WHERE at < ?', [time() - 3 * 86400]);
+    $id = sha1($userId . '|' . $name . '|' . $size . '|' . (string)($in['lastModified'] ?? '') . '|' . $role);
+    $meta = pending_upload_get($id);
+    if (!$meta) {
+        $base = 'uploads/' . date('Y') . '/' . date('m') . '/' . bin2hex(random_bytes(8));
+        $meta = ['name' => $name, 'size' => $size, 'ext' => $ext, 'role' => $role, 'user' => $userId, 'base' => $base, 'path' => $base . '.' . upload_store_ext($ext)];
+        insert('pending_uploads', ['id' => $id, 'meta' => json_encode($meta), 'at' => time()]);
+    }
+    // Versões reduzidas geradas no navegador (a hospedagem sem GD não as produz)
+    $variants = [];
+    if (in_array($ext, ['jpg', 'jpeg', 'png', 'webp'], true)) {
+        foreach ((array)($in['variants'] ?? []) as $v) {
+            $w = (int)($v['w'] ?? 0);
+            $vx = (string)($v['ext'] ?? '');
+            if (!in_array($w, IMAGE_WIDTHS, true) || !isset(VARIANT_EXTS[$vx])) continue;
+            $vp = $meta['base'] . '-' . $w . '.' . $vx;
+            $variants[] = ['w' => $w, 'path' => $vp, 'type' => VARIANT_EXTS[$vx], 'token' => storage_sign_upload($vp)];
+        }
+    }
+    return [
+        'uploadId' => $id,
+        'mode' => 'supabase',
+        'path' => $meta['path'],
+        'type' => upload_mime_for($ext),
+        'token' => storage_sign_upload($meta['path']),
+        'variants' => $variants,
+        'storage' => storage_client_config(),
+    ];
+}
+
+function upload_complete_remote(string $id, array $in, int $userId): array
+{
+    $meta = pending_upload_get($id);
+    if (!$meta) throw new UserError('Envio não encontrado. Selecione o arquivo novamente.');
+    $path = (string)$meta['path'];
+    $ext = (string)$meta['ext'];
+    [$kind, $mimes] = upload_types()[$ext];
+    $probe = storage_probe($path);
+    if (!$probe || $probe[0] !== (int)$meta['size']) throw new UserError('O envio ainda não terminou.');
+    $mime = 'application/octet-stream';
+    if (function_exists('finfo_open')) {
+        $fi = finfo_open(FILEINFO_MIME_TYPE);
+        $mime = (string)finfo_buffer($fi, $probe[1]);
+        finfo_close($fi);
+    }
+    if (!in_array($mime, $mimes, true)) {
+        storage_delete([$path]);
+        q('DELETE FROM pending_uploads WHERE id = ?', [$id]);
+        throw new UserError('O conteúdo do arquivo não corresponde à extensão .' . $ext . ' (' . $mime . ').');
+    }
+    if ($kind === 'video' && in_array($mime, ['video/quicktime', 'application/octet-stream', 'video/x-m4v', 'application/mp4'], true)) $mime = 'video/mp4';
+    if ($ext === 'avif') $mime = 'image/avif';
+
+    $row = [
+        'kind' => $kind,
+        'role' => $meta['role'] ?? 'library',
+        'path' => $path,
+        'original_name' => mb_substr((string)$meta['name'], 0, 200),
+        'mime' => $mime,
+        'size' => (int)$meta['size'],
+        'width' => null, 'height' => null, 'duration' => null,
+        'variants' => null,
+        'alt' => mb_substr(trim((string)($in['alt'] ?? '')), 0, 300),
+        'created_at' => now(),
+    ];
+    $cw = (int)($in['width'] ?? 0); $ch = (int)($in['height'] ?? 0);
+    if ($kind === 'image') {
+        $data = (int)$meta['size'] <= 40 * 1024 * 1024 ? storage_get($path) : null;
+        if ($ext === 'svg') {
+            if ($data === null || stripos($data, '<svg') === false) { storage_delete([$path]); throw new UserError('SVG inválido.'); }
+            $clean = svg_sanitize_string($data);
+            storage_put($path, $clean, 'image/svg+xml');
+            [$row['width'], $row['height']] = svg_size_string($clean);
+            $row['size'] = strlen($clean);
+            $mime = $row['mime'] = 'image/svg+xml';
+        } else {
+            $info = $data !== null ? @getimagesizefromstring($data) : false;
+            if ($info) {
+                [$w, $h] = $info;
+                // Fotos com rotação EXIF: o navegador informa a orientação de exibição
+                if ($cw === $h && $ch === $w) { $w = $cw; $h = $ch; }
+                $row['width'] = $w; $row['height'] = $h;
+            } elseif ($cw > 0 && $ch > 0 && $cw < 20000 && $ch < 20000) {
+                $row['width'] = $cw; $row['height'] = $ch;
+            }
+            $vars = [];
+            foreach ((array)($in['variants'] ?? []) as $v) {
+                $vw = (int)($v['w'] ?? 0);
+                $vx = (string)($v['ext'] ?? '');
+                if (!in_array($vw, IMAGE_WIDTHS, true) || !isset(VARIANT_EXTS[$vx])) continue;
+                $vp = $meta['base'] . '-' . $vw . '.' . $vx;
+                $pr = storage_probe($vp, 64);
+                if ($pr && $pr[0] > 0) $vars[$vw] = $vp;
+            }
+            $row['variants'] = $vars ? json_encode($vars) : null;
+        }
+    } elseif ($kind === 'video') {
+        $row['width'] = $cw > 0 && $cw < 20000 ? $cw : null;
+        $row['height'] = $ch > 0 && $ch < 20000 ? $ch : null;
+        $d = (float)($in['duration'] ?? 0);
+        $row['duration'] = $d > 0 && $d < 86400 ? round($d, 2) : null;
+    }
+    $mid = insert('media', $row);
+    q('DELETE FROM pending_uploads WHERE id = ?', [$id]);
+    return media_json(one('SELECT * FROM media WHERE id = ?', [$mid]));
+}
+
 /* ---------- Processamento de imagem (GD) ---------- */
 
 function image_process(string $abs, string $mime): array
@@ -390,19 +528,28 @@ function svg_sanitize(string $abs): bool
 {
     $s = (string)file_get_contents($abs);
     if (stripos($s, '<svg') === false) return false;
+    file_put_contents($abs, svg_sanitize_string($s));
+    return true;
+}
+
+function svg_sanitize_string(string $s): string
+{
     $s = preg_replace('#<script\b[^>]*>.*?</script>#is', '', $s) ?? '';
     $s = preg_replace('#<script\b[^>]*/?>#is', '', $s) ?? '';
     $s = preg_replace('#<foreignObject\b[^>]*>.*?</foreignObject>#is', '', $s) ?? '';
     $s = preg_replace('#\son[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)#i', '', $s) ?? '';
     $s = preg_replace('#(href|xlink:href)\s*=\s*(["\'])\s*javascript:[^"\']*\2#i', '$1="#"', $s) ?? '';
-    $s = preg_replace('#<!ENTITY[^>]*>#i', '', $s) ?? '';
-    file_put_contents($abs, $s);
-    return true;
+    return preg_replace('#<!ENTITY[^>]*>#i', '', $s) ?? '';
 }
 
 function svg_size(string $abs): array
 {
-    $s = (string)file_get_contents($abs, false, null, 0, 4096);
+    return svg_size_string((string)file_get_contents($abs, false, null, 0, 4096));
+}
+
+function svg_size_string(string $s): array
+{
+    $s = substr($s, 0, 4096);
     if (preg_match('/viewBox\s*=\s*["\']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i', $s, $m)) {
         return [(int)round((float)$m[1]), (int)round((float)$m[2])];
     }
@@ -433,11 +580,7 @@ function media_delete(int $id): void
 {
     $m = one('SELECT * FROM media WHERE id = ?', [$id]);
     if (!$m) return;
-    $files = [ROOT_DIR . '/' . $m['path']];
-    foreach (media_variants($m) as $p) $files[] = ROOT_DIR . '/' . $p;
-    foreach ($files as $f) {
-        if (is_file($f) && str_starts_with(realpath($f) ?: '', realpath(UPLOADS_DIR) ?: '/nao-existe')) @unlink($f);
-    }
+    storage_delete(array_merge([(string)$m['path']], array_values(media_variants($m))));
     q('UPDATE projects SET cover_id = NULL WHERE cover_id = ?', [$id]);
     q('UPDATE clients SET logo_id = NULL WHERE logo_id = ?', [$id]);
     q('UPDATE categories SET cover_id = NULL WHERE cover_id = ?', [$id]);

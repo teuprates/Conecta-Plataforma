@@ -19,6 +19,7 @@ $cfg = [
     'base' => base_path(),
     'csrf' => csrf_token(),
     'chunk' => upload_max_chunk(),
+    'storage' => storage_remote() ? 'supabase' : 'local',
     'maxUpload' => (int)setting('max_upload_mb') * 1024 * 1024,
     'formats' => array_map(fn($f) => ['label' => $f[0], 'desc' => $f[1]], project_formats()),
 ];
