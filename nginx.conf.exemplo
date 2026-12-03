@@ -1,0 +1,39 @@
+# CONECTA — exemplo de configuração para VPS com Nginx + PHP-FPM
+# Ajuste server_name, root e a versão do PHP-FPM. Depois: sudo nginx -t && sudo systemctl reload nginx
+server {
+    listen 80;
+    server_name seudominio.com.br www.seudominio.com.br;
+    root /var/www/conecta;
+    index index.php;
+
+    # Partes de upload de até 64 MB (os vídeos inteiros podem ser bem maiores)
+    client_max_body_size 64m;
+
+    # Pastas internas e arquivos sensíveis
+    location ~ ^/(app|storage)(/|$) { deny all; return 404; }
+    location ~ /\.(?!well-known/) { deny all; return 404; }
+    location ~* \.(sqlite|log|md)$ { deny all; return 404; }
+    location ~* ^/(config|config\.exemplo)\.php$ { deny all; return 404; }
+
+    # Nada é executado dentro de uploads
+    location ^~ /uploads/ {
+        location ~* \.(php\d?|phtml|phar|pl|py|cgi|sh)$ { deny all; return 404; }
+        add_header X-Content-Type-Options nosniff;
+        add_header Content-Security-Policy "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox";
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    location /assets/ { expires 1y; try_files $uri =404; }
+
+    location / { try_files $uri /index.php?$query_string; }
+
+    location = /index.php {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root/index.php;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_read_timeout 300;
+    }
+
+    location ~ \.php$ { return 404; }
+}
