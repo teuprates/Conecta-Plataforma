@@ -71,6 +71,29 @@ Hostinger, HostGator, Locaweb, KingHost e similares atendem a esses requisitos n
 
 No Nginx, o `.htaccess` não vale: as regras de segurança equivalentes já estão no `nginx.conf.exemplo`.
 
+### 3.3 Vercel + Supabase
+
+A Vercel não tem disco permanente nem executa PHP por padrão. Por isso, nela a plataforma roda com o runtime `vercel-php` (configurado em `vercel.json`), guarda o banco no **Postgres do Supabase** e os vídeos e imagens no **Supabase Storage**. Os arquivos vão direto do navegador para o Supabase, em partes e com retomada, sem passar pelo limite de 4,5 MB por requisição da Vercel.
+
+Variáveis de ambiente do projeto na Vercel (*Settings → Environment Variables*):
+
+| Variável | Valor |
+|---|---|
+| `DATABASE_URL` | String do **Transaction pooler** (porta 6543) do Supabase: `postgresql://USUARIO.REF:SENHA@aws-X-REGIAO.pooler.supabase.com:6543/postgres?sslmode=require` |
+| `SUPABASE_URL` | `https://REF.supabase.co` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Chave **service_role** (ou *secret*) do Supabase. Fica só no servidor; nunca a coloque no navegador |
+| `SUPABASE_ANON_KEY` | Chave pública (*anon* ou *publishable*) |
+| `SUPABASE_BUCKET` | Nome do bucket público das mídias (padrão: `conecta`) |
+
+As tabelas são criadas automaticamente na primeira conexão. O bucket precisa existir e ser **público** (crie no painel do Supabase, em *Storage*). Depois de configurar, publique de novo e acesse o domínio: o instalador confere a conexão e cria o acesso de administrador.
+
+Observações:
+- O limite de tamanho por arquivo é o do plano do Supabase (no plano gratuito, 50 MB por arquivo). Para vídeos maiores, ajuste em *Storage → Settings* num plano pago.
+- As versões reduzidas das imagens são geradas no próprio navegador durante o envio.
+- *Configurações → Baixar cópia do banco de dados* gera um arquivo JSON com todas as tabelas. Os arquivos de mídia ficam no bucket do Supabase.
+- O aviso por e-mail do formulário de contato usa a função `mail()` do PHP, e a Vercel não tem servidor de e-mail para enviá-lo. As solicitações continuam chegando normalmente no painel.
+- Sem essas variáveis, a plataforma volta a usar SQLite e a pasta `uploads`, como nas seções 3.1 e 3.2.
+
 ---
 
 ## 4. Primeiros passos no painel
